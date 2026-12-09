@@ -1225,7 +1225,7 @@ def test_materialize_interrupted_publish_rerun_recovers(
         errors: str | None = None,
         newline: str | None = None,
     ) -> int:
-        if path.name == sidecar_path(dest).name:
+        if path.name.startswith(sidecar_path(dest).name):
             raise OSError("injected sidecar write interruption")
         return original_write_text(
             path, data, encoding=encoding, errors=errors, newline=newline
@@ -1507,3 +1507,66 @@ def test_materialize_empty_source_publishes_empty_dataset(tmp_path: Path) -> Non
 
     assert lance.dataset(str(dest)).count_rows() == 0
     assert materialize_lance_subset(source, dest, txid=None, columns=("a",)) == dest
+
+
+def test_materialize_empty_source_interrupted_publish_rerun_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed empty stage is resumed when publication was interrupted.
+
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param monkeypatch: Pytest fixture injecting the interrupted publish.
+    """
+    source = str(tmp_path / "empty.lance")
+    lance.write_dataset(pa.table({"a": pa.array([], type=pa.int64())}), source)
+    dest = tmp_path / "out" / "train.lance"
+    with monkeypatch.context() as context:
+        writes: list[object] = []
+        original_write_text = Path.write_text
+
+        def fail_second_write(path: Path, data: str, encoding: str | None = None) -> int:
+            writes.append(path)
+            if len(writes) == 2:
+                raise OSError(5, "publish interrupted")
+            return original_write_text(path, data, encoding=encoding)
+
+        context.setattr(Path, "write_text", fail_second_write)
+        with pytest.raises(OSError, match="publish interrupted"):
+            materialize_lance_subset(source, dest, txid=None, columns=("a",))
+
+    materialize_lance_subset(source, dest, txid=None, columns=("a",))
+
+    assert lance.dataset(str(dest)).count_rows() == 0
+
+
+def test_materialize_failed_final_sidecar_write_keeps_staged_rows(
+    ten_row_source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A torn publish-time sidecar write never invalidates committed staging.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param monkeypatch: Pytest fixture tearing the second sidecar write.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    original_write_text = Path.write_text
+    sidecar_writes: list[Path] = []
+
+    def tear_second_sidecar_write(path: Path, data: str, encoding: str | None = None) -> int:
+        if path.name.startswith(sidecar_path(dest).name):
+            sidecar_writes.append(path)
+            if len(sidecar_writes) == 2:
+                original_write_text(path, data[:10], encoding=encoding)
+                raise OSError(28, "No space left on device")
+        return original_write_text(path, data, encoding=encoding)
+
+    with monkeypatch.context() as context:
+        context.setattr(Path, "write_text", tear_second_sidecar_write)
+        with pytest.raises(OSError, match="No space left"):
+            materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",))
+
+    with capture_logs() as logs:
+        materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",))
+
+    assert [log["staged_rows"] for log in logs if log["event"] == "lance_materialize.resume"] == [10]
+    assert lance.dataset(str(dest)).to_table()["a"].to_pylist() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]

@@ -525,6 +525,20 @@ def _evict_lance_data_cache(dataset_path: Path) -> None:
             )
 
 
+def _write_sidecar(dataset_path: Path, manifest: MaterializeManifest) -> None:
+    """Atomically replace a dataset directory's sidecar manifest.
+
+    A torn in-place write would leave committed staging unidentifiable.
+
+    :param dataset_path: Staging or materialized dataset directory.
+    :param manifest: Manifest to persist.
+    """
+    manifest_path = sidecar_path(dataset_path)
+    pending_path = manifest_path.with_name(f"{manifest_path.name}.tmp")
+    pending_path.write_text(manifest.model_dump_json(), encoding="utf-8")
+    pending_path.replace(manifest_path)
+
+
 @contextmanager
 def _destination_lock(dest_path: Path) -> Iterator[None]:
     """Hold the exclusive writer lock for one destination until the block exits.
@@ -564,7 +578,7 @@ def _open_resumable_staging(
             )
             shutil.rmtree(staging_path)
         staging_path.mkdir(parents=True)
-        sidecar_path(staging_path).write_text(manifest.model_dump_json(), encoding="utf-8")
+        _write_sidecar(staging_path, manifest)
         return None
     # An interrupted commit leaves data files no version references; Lance's
     # own cleanup keeps files newer than the latest manifest.
@@ -573,7 +587,8 @@ def _open_resumable_staging(
         for fragment in staged.get_fragments()
         for data_file in fragment.data_files()
     }
-    for data_path in (staging_path / "data").iterdir():
+    # A zero-row stage has no data directory.
+    for data_path in (staging_path / "data").glob("*"):
         if data_path.name not in committed:
             data_path.unlink()
     logger.info(
@@ -727,9 +742,7 @@ def _write_materialized_snapshot(
         published_manifest = manifest.model_copy(
             update={"materialized_txid": transaction.uuid}
         )
-        sidecar_path(staging_path).write_text(
-            published_manifest.model_dump_json(), encoding="utf-8"
-        )
+        _write_sidecar(staging_path, published_manifest)
         staging_path.replace(dest_path)
     _evict_lance_data_cache(dest_path)
     logger.info(
