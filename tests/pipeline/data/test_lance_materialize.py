@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -14,10 +14,12 @@ from typing import cast
 
 import lance
 import pyarrow as pa
+from lance.fragment import write_fragments
 import pytest
 from structlog.testing import capture_logs
 
 from synth_setter.pipeline import r2_io
+from synth_setter.pipeline.data import lance_materialize
 from synth_setter.pipeline.data.lance_materialize import (
     MaterializeManifest,
     _open_source,
@@ -1181,26 +1183,23 @@ def test_materialize_concurrent_identical_requests_publish_one_valid_cache(
     source, txid = two_version_source
     dest = tmp_path / "out" / "train.lance"
     barrier = Barrier(2)
+    write_calls: list[object] = []
     real_write_dataset = cast(Callable[..., lance.LanceDataset], lance.write_dataset)
 
-    def synchronized_write(*args: object, **kwargs: object) -> lance.LanceDataset:
-        barrier.wait()
+    def counting_write(*args: object, **kwargs: object) -> lance.LanceDataset:
+        write_calls.append(args[1])
         return real_write_dataset(*args, **kwargs)
 
-    monkeypatch.setattr(lance, "write_dataset", synchronized_write)
+    def materialize_after_barrier() -> Path:
+        barrier.wait()
+        return materialize_lance_subset(source, dest, txid=txid, columns=("a",))
+
+    monkeypatch.setattr(lance, "write_dataset", counting_write)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [
-            executor.submit(
-                materialize_lance_subset,
-                source,
-                dest,
-                txid=txid,
-                columns=("a",),
-            )
-            for _ in range(2)
-        ]
+        futures = [executor.submit(materialize_after_barrier) for _ in range(2)]
         assert [future.result() for future in futures] == [dest, dest]
 
+    assert len(write_calls) == 1
     assert materialize_lance_subset(source, dest, txid=txid, columns=("a",)) == dest
 
 
@@ -1226,7 +1225,7 @@ def test_materialize_interrupted_publish_rerun_recovers(
         errors: str | None = None,
         newline: str | None = None,
     ) -> int:
-        if path.name == sidecar_path(dest).name:
+        if path.name.startswith(sidecar_path(dest).name):
             raise OSError("injected sidecar write interruption")
         return original_write_text(
             path, data, encoding=encoding, errors=errors, newline=newline
@@ -1238,7 +1237,6 @@ def test_materialize_interrupted_publish_rerun_recovers(
             materialize_lance_subset(source, dest, txid=txid, columns=("a",))
 
     assert not dest.exists()
-    assert not list(dest.parent.glob(f".{dest.name}.*.partial"))
     assert materialize_lance_subset(source, dest, txid=txid, columns=("a",)) == dest
 
 
@@ -1344,3 +1342,231 @@ def test_materialize_tampered_sidecar_hash_raises(
     sidecar_path(dest).write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="hash"):
         materialize_lance_subset(source, dest, txid=txid, columns=("a",), limit=3)
+
+
+@pytest.fixture
+def ten_row_source(tmp_path: Path) -> str:
+    """Write a ten-row, five-fragment local Lance dataset.
+
+    :param tmp_path: Pytest temp dir holding the source dataset.
+    :returns: Source path; rows are a=0..9 with b="r0".."r9".
+    """
+    source = str(tmp_path / "ten.lance")
+    lance.write_dataset(
+        pa.table({"a": list(range(10)), "b": [f"r{i}" for i in range(10)]}),
+        source,
+        max_rows_per_file=2,
+    )
+    return source
+
+
+@pytest.fixture
+def interrupt_third_commit(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Roll an output file per scan batch and kill the writer mid third commit.
+
+    The interrupted commit leaves an uncommitted data file behind, as a killed process does.
+
+    :param monkeypatch: Shrinks the output file size and replaces the Lance writer.
+    :returns: Callable restoring the real writer for the resumed run.
+    """
+    real_write_dataset = cast(Callable[..., lance.LanceDataset], lance.write_dataset)
+    calls: list[object] = []
+
+    def interrupted_write(
+        data: Iterator[pa.RecordBatch], uri: str, **kwargs: object
+    ) -> lance.LanceDataset:
+        calls.append(uri)
+        if len(calls) == 3:
+            write_fragments(pa.Table.from_batches(list(data)), uri)
+            raise KeyboardInterrupt
+        return real_write_dataset(data, uri, **kwargs)
+
+    monkeypatch.setattr(lance_materialize, "LANCE_MAX_BYTES_PER_FILE", 1)
+    monkeypatch.setattr(lance, "write_dataset", interrupted_write)
+    return lambda: monkeypatch.setattr(lance, "write_dataset", real_write_dataset)
+
+
+def test_materialize_interrupted_then_resumed_equals_uninterrupted(
+    ten_row_source: str, tmp_path: Path, interrupt_third_commit: Callable[[], None]
+) -> None:
+    """A resumed materialization publishes the same rows, in order, as one clean run.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param interrupt_third_commit: Kills the first run after two committed batches.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    with pytest.raises(KeyboardInterrupt):
+        materialize_lance_subset(
+            ten_row_source, dest, txid=None, columns=("a", "b"), batch_size=2
+        )
+    assert not dest.exists()
+    interrupt_third_commit()
+
+    with capture_logs() as logs:
+        materialize_lance_subset(
+            ten_row_source, dest, txid=None, columns=("a", "b"), batch_size=2
+        )
+
+    resumed = lance.dataset(str(dest))
+    assert resumed.to_table().to_pydict() == {
+        "a": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "b": ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"],
+    }
+    assert [log["staged_rows"] for log in logs if log["event"] == "lance_materialize.resume"] == [4]
+    data_files = {path.name for path in (dest / "data").iterdir()}
+    assert data_files == {
+        data_file.path for fragment in resumed.get_fragments() for data_file in fragment.data_files()
+    }
+    assert materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a", "b")) == dest
+
+
+def test_materialize_resume_with_row_limit_stops_at_limit(
+    ten_row_source: str, tmp_path: Path, interrupt_third_commit: Callable[[], None]
+) -> None:
+    """A resumed capped request publishes exactly the first ``limit`` rows.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param interrupt_third_commit: Kills the first run after two committed batches.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    with pytest.raises(KeyboardInterrupt):
+        materialize_lance_subset(
+            ten_row_source, dest, txid=None, columns=("a",), limit=7, batch_size=2
+        )
+    interrupt_third_commit()
+
+    materialize_lance_subset(
+        ten_row_source, dest, txid=None, columns=("a",), limit=7, batch_size=2
+    )
+
+    assert lance.dataset(str(dest)).to_table()["a"].to_pylist() == [0, 1, 2, 3, 4, 5, 6]
+
+
+def test_materialize_resume_with_changed_columns_restarts_from_zero(
+    ten_row_source: str, tmp_path: Path, interrupt_third_commit: Callable[[], None]
+) -> None:
+    """Staging from a different request is discarded, never continued.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param interrupt_third_commit: Kills the first run after two committed batches.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    with pytest.raises(KeyboardInterrupt):
+        materialize_lance_subset(
+            ten_row_source, dest, txid=None, columns=("a", "b"), batch_size=2
+        )
+    interrupt_third_commit()
+
+    with capture_logs() as logs:
+        materialize_lance_subset(ten_row_source, dest, txid=None, columns=("b",), batch_size=2)
+
+    restarted = lance.dataset(str(dest))
+    assert restarted.to_table().to_pydict() == {
+        "b": ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"]
+    }
+    events = [log["event"] for log in logs]
+    assert "lance_materialize.staging_discarded" in events
+    assert "lance_materialize.resume" not in events
+
+
+def test_materialize_resume_after_source_advance_restarts_from_new_snapshot(
+    ten_row_source: str, tmp_path: Path, interrupt_third_commit: Callable[[], None]
+) -> None:
+    """An unpinned resume never mixes rows staged from an older source version.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param interrupt_third_commit: Kills the first run after two committed batches.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    with pytest.raises(KeyboardInterrupt):
+        materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",), batch_size=2)
+    interrupt_third_commit()
+    lance.write_dataset(
+        pa.table({"a": [100, 101], "b": ["x", "y"]}), ten_row_source, mode="overwrite"
+    )
+
+    materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",), batch_size=2)
+
+    assert lance.dataset(str(dest)).to_table()["a"].to_pylist() == [100, 101]
+
+
+def test_materialize_empty_source_publishes_empty_dataset(tmp_path: Path) -> None:
+    """A source with no rows still publishes a valid, reusable dataset.
+
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    """
+    source = str(tmp_path / "empty.lance")
+    lance.write_dataset(pa.table({"a": pa.array([], type=pa.int64())}), source)
+    dest = tmp_path / "out" / "train.lance"
+
+    materialize_lance_subset(source, dest, txid=None, columns=("a",))
+
+    assert lance.dataset(str(dest)).count_rows() == 0
+    assert materialize_lance_subset(source, dest, txid=None, columns=("a",)) == dest
+
+
+def test_materialize_empty_source_interrupted_publish_rerun_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed empty stage is resumed when publication was interrupted.
+
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param monkeypatch: Pytest fixture injecting the interrupted publish.
+    """
+    source = str(tmp_path / "empty.lance")
+    lance.write_dataset(pa.table({"a": pa.array([], type=pa.int64())}), source)
+    dest = tmp_path / "out" / "train.lance"
+    with monkeypatch.context() as context:
+        writes: list[object] = []
+        original_write_text = Path.write_text
+
+        def fail_second_write(path: Path, data: str, encoding: str | None = None) -> int:
+            writes.append(path)
+            if len(writes) == 2:
+                raise OSError(5, "publish interrupted")
+            return original_write_text(path, data, encoding=encoding)
+
+        context.setattr(Path, "write_text", fail_second_write)
+        with pytest.raises(OSError, match="publish interrupted"):
+            materialize_lance_subset(source, dest, txid=None, columns=("a",))
+
+    materialize_lance_subset(source, dest, txid=None, columns=("a",))
+
+    assert lance.dataset(str(dest)).count_rows() == 0
+
+
+def test_materialize_failed_final_sidecar_write_keeps_staged_rows(
+    ten_row_source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A torn publish-time sidecar write never invalidates committed staging.
+
+    :param ten_row_source: Ten-row local source dataset.
+    :param tmp_path: Pytest fixture providing a fresh test directory.
+    :param monkeypatch: Pytest fixture tearing the second sidecar write.
+    """
+    dest = tmp_path / "out" / "train.lance"
+    original_write_text = Path.write_text
+    sidecar_writes: list[Path] = []
+
+    def tear_second_sidecar_write(path: Path, data: str, encoding: str | None = None) -> int:
+        if path.name.startswith(sidecar_path(dest).name):
+            sidecar_writes.append(path)
+            if len(sidecar_writes) == 2:
+                original_write_text(path, data[:10], encoding=encoding)
+                raise OSError(28, "No space left on device")
+        return original_write_text(path, data, encoding=encoding)
+
+    with monkeypatch.context() as context:
+        context.setattr(Path, "write_text", tear_second_sidecar_write)
+        with pytest.raises(OSError, match="No space left"):
+            materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",))
+
+    with capture_logs() as logs:
+        materialize_lance_subset(ten_row_source, dest, txid=None, columns=("a",))
+
+    assert [log["staged_rows"] for log in logs if log["event"] == "lance_materialize.resume"] == [10]
+    assert lance.dataset(str(dest)).to_table()["a"].to_pylist() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
