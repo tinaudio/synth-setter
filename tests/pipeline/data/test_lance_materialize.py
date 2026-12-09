@@ -1362,11 +1362,11 @@ def ten_row_source(tmp_path: Path) -> str:
 
 @pytest.fixture
 def interrupt_third_commit(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
-    """Commit every scan batch separately and kill the writer mid third commit.
+    """Roll an output file per scan batch and kill the writer mid third commit.
 
     The interrupted commit leaves an uncommitted data file behind, as a killed process does.
 
-    :param monkeypatch: Shrinks the commit size and replaces the Lance writer.
+    :param monkeypatch: Shrinks the output file size and replaces the Lance writer.
     :returns: Callable restoring the real writer for the resumed run.
     """
     real_write_dataset = cast(Callable[..., lance.LanceDataset], lance.write_dataset)
@@ -1381,7 +1381,7 @@ def interrupt_third_commit(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None
             raise KeyboardInterrupt
         return real_write_dataset(data, uri, **kwargs)
 
-    monkeypatch.setattr(lance_materialize, "_RESUME_COMMIT_BYTES", 1)
+    monkeypatch.setattr(lance_materialize, "LANCE_MAX_BYTES_PER_FILE", 1)
     monkeypatch.setattr(lance, "write_dataset", interrupted_write)
     return lambda: monkeypatch.setattr(lance, "write_dataset", real_write_dataset)
 

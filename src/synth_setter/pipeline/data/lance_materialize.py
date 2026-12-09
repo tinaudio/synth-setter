@@ -7,8 +7,8 @@ materialized directory records the request and gates cache reuse: a request
 may reuse an intact copy containing every requested column; all other drift
 fails loudly.
 
-The scan is committed to a staging dataset in bounded pieces, so an
-interrupted request resumes after its last committed row; staging written
+The scan is committed to a staging dataset once per output file, so an
+interrupted request resumes after its last committed file; staging written
 for any other request or source snapshot is discarded, never continued.
 """
 
@@ -63,8 +63,6 @@ _HIGH_MEMORY_MATERIALIZE_FRAGMENT_READAHEAD = 128
 _HIGH_MEMORY_MATERIALIZE_BATCH_READAHEAD = 2
 _HIGH_MEMORY_MATERIALIZE_MAX_ROWS_PER_GROUP = 4096
 _HIGH_MEMORY_MATERIALIZE_MAX_BYTES_PER_FILE = 256 * 1024**3
-# Arrow bytes staged per commit: bounds the work an interruption can lose.
-_RESUME_COMMIT_BYTES = 8 * 1024**3
 _RETRYABLE_LANCE_IO_MARKERS = (
     "408 request timeout",
     "429 too many requests",
@@ -609,8 +607,9 @@ def _stage_snapshot(
 ) -> lance.LanceDataset:
     """Append the request's not-yet-staged rows to the staging dataset.
 
-    Each commit holds about ``_RESUME_COMMIT_BYTES`` of scanned rows, so an
-    interruption loses at most the commit in flight.
+    Rows are committed each time one output file's worth (the tuning's
+    ``max_bytes_per_file``) has been scanned, so an interruption loses at most
+    the file in flight.
 
     :param snapshot: Selected source dataset snapshot.
     :param staging_path: Staging dataset directory for the destination.
@@ -664,13 +663,13 @@ def _stage_snapshot(
 
     scanned_bytes = 0
 
-    def commit_index(batch: pa.RecordBatch) -> int:
+    def output_file_index(batch: pa.RecordBatch) -> int:
         nonlocal scanned_bytes
-        index = scanned_bytes // _RESUME_COMMIT_BYTES
+        index = scanned_bytes // max_bytes_per_file
         scanned_bytes += batch.nbytes
         return index
 
-    for _, batches in groupby(scanner.to_batches(), key=commit_index):
+    for _, batches in groupby(scanner.to_batches(), key=output_file_index):
         staged = commit(batches)
     # A request selecting no rows still publishes an empty dataset.
     return commit(iter(())) if staged is None else staged
